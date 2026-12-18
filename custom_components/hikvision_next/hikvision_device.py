@@ -50,6 +50,7 @@ class HikvisionDevice(ISAPIClient):
         config = entry.data if entry else data
         self.entry = entry
         self.hass = hass
+        self.hass_device_id: str
         self.auth_token_expired = False
         self.control_alarm_server_host = config[CONF_SET_ALARM_SERVER]
         self.alarm_server_host = config[CONF_ALARM_SERVER_HOST]
@@ -111,7 +112,7 @@ class HikvisionDevice(ISAPIClient):
                 model=camera_info.model,
                 name=camera_info.name,
                 sw_version=camera_info.firmware if is_ip_camera else "Unknown",
-                via_device=(DOMAIN, self.device_info.serial_no) if self.device_info.is_nvr else None,
+                via_device_id=self.hass_device_id if self.device_info.is_nvr else None,
             )
 
     def get_device_event_capabilities(

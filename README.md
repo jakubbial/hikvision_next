@@ -4,6 +4,8 @@
 
 The Home Assistant integration for Hikvision NVRs and IP cameras. Receives and switches detection of alarm events. Provides video streams.
 
+Requires Home Assistant Core 2026.8 or newer.
+
 ## Features
 
 - Camera entities for main and sub streams

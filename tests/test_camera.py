@@ -1,16 +1,26 @@
 """Tests for camera platform."""
 
+import asyncio
+from copy import deepcopy
+import json
+from pathlib import Path
+
 import pytest
 import respx
 import httpx
 from homeassistant.core import HomeAssistant
 from homeassistant.const import STATE_IDLE
 from homeassistant.components.camera.helper import get_camera_from_entity_id
-from homeassistant.components.camera import DOMAIN as CAMERA_DOMAIN
+from homeassistant.components.camera import Camera, DOMAIN as CAMERA_DOMAIN
+from homeassistant.config_entries import ConfigEntryState
+from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.helpers import device_registry as dr
+from homeassistant.util import slugify
 from custom_components.hikvision_next.hikvision_device import HikvisionDevice
+from custom_components.hikvision_next.isapi import ISAPIClient
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 from tests.conftest import load_fixture
-from tests.conftest import TEST_HOST
+from tests.conftest import TEST_CONFIG, TEST_HOST, mock_device_endpoints
 import homeassistant.helpers.entity_registry as er
 
 
@@ -147,3 +157,113 @@ async def test_nvr_with_onvif_cameras(hass: HomeAssistant, init_integration: Moc
         unique_serial_no.add(camera.serial_no)
 
     assert len(device.cameras) == len(unique_serial_no)
+
+
+@pytest.fixture
+def nvr_channels(monkeypatch):
+    """Provide changeable NVR channels and four H.265 streams."""
+    data = json.loads(Path("tests/fixtures/devices/DS-7608NXI-I2.json").read_text())["data"]["ISAPI"]
+    channels = deepcopy(data["ContentMgmt/InputProxy/channels"]["response"]["InputProxyChannelList"]["InputProxyChannel"])
+    driveway, garden = channels[0], channels[2]
+    driveway["sourceInputPortDescriptor"].update(
+        proxyProtocol="HIKVISION", ipAddress="192.168.254.4", managePortNo="8000", srcInputPort="1"
+    )
+    garden["name"] = None
+    garden["sourceInputPortDescriptor"].update(
+        proxyProtocol="ONVIF", ipAddress="192.168.254.3", managePortNo="80", srcInputPort="1", serialNumber=None
+    )
+    selected = [garden]
+    original_request = ISAPIClient.request
+    original_refresh = Camera.async_refresh_providers
+
+    async def refresh_providers(camera, *, write_state=True):
+        await original_refresh(camera, write_state=write_state)
+        await asyncio.sleep(0)
+
+    async def request(client, method, url, present="dict", data=None):
+        if method == "GET" and url == "ContentMgmt/InputProxy/channels":
+            return {"InputProxyChannelList": {"InputProxyChannel": deepcopy(selected)}}
+        if method == "GET" and url.startswith("Streaming/channels/"):
+            stream_id = url.rsplit("/", 1)[-1]
+            if stream_id in ("101", "102", "301", "302"):
+                response = deepcopy(streams[stream_id])
+                response["StreamingChannel"]["Video"]["videoCodecType"] = "H.265"
+                if stream_id.startswith("3"):
+                    response["StreamingChannel"]["Audio"].update(enabled="true", audioCompressionType="UNKOWN")
+                return response
+            return {}
+        return await original_request(client, method, url, present, data)
+
+    streams = {stream: data[f"Streaming/channels/{stream}"]["response"] for stream in ("101", "102", "301", "302")}
+    monkeypatch.setattr(ISAPIClient, "request", request)
+    monkeypatch.setattr(Camera, "async_refresh_providers", refresh_providers)
+    return selected, driveway, garden
+
+
+def assert_nvr_camera_registry(hass, entry, channels):
+    """Assert all streams are registered against their camera and NVR."""
+    device = entry.runtime_data
+    registry = er.async_get(hass)
+    devices = dr.async_get(hass)
+    nvr = devices.async_get_device_by_identifier(("hikvision_next", device.device_info.serial_no), entry.entry_id)
+    assert nvr is not None
+    assert [camera.id for camera in device.cameras] == [int(channel["id"]) for channel in channels]
+    result = {}
+    for channel in channels:
+        camera_id = int(channel["id"])
+        camera = device.get_camera_by_id(camera_id)
+        assert camera.input_port == 1
+        source = channel["sourceInputPortDescriptor"]
+        expected_serial = source["serialNumber"] or f"{device.device_info.serial_no}_{source['proxyProtocol']}_{camera_id}"
+        assert camera.serial_no == expected_serial
+        camera_device = devices.async_get_device_by_identifier(("hikvision_next", camera.serial_no), entry.entry_id)
+        assert camera_device is not None
+        assert camera_device.id != nvr.id
+        assert camera_device.via_device_id == nvr.id
+        for suffix in (1, 2):
+            stream_id = camera_id * 100 + suffix
+            unique_id = slugify(f"{device.device_info.serial_no.lower()}_{stream_id}")
+            entity_id = registry.async_get_entity_id("camera", "hikvision_next", unique_id)
+            assert entity_id is not None
+            registered = registry.async_get(entity_id)
+            assert registered.device_id == camera_device.id
+            assert registered.disabled == (suffix == 2)
+            if suffix == 1:
+                assert hass.states.get(entity_id) is not None
+            result[stream_id] = (entity_id, registered.device_id)
+    return result
+
+
+@pytest.mark.parametrize("channel_ids", [(3,), (1, 3), (3, 1)])
+async def test_nvr_camera_registry(hass, mock_isapi, mock_config_entry, nvr_channels, channel_ids):
+    """Register D3 alone or both channels in either order."""
+    selected, driveway, garden = nvr_channels
+    selected[:] = [driveway if channel_id == 1 else garden for channel_id in channel_ids]
+    mock_device_endpoints("DS-7608NXI-I2")
+    mock_config_entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(mock_config_entry.entry_id)
+    await hass.async_block_till_done()
+    assert mock_config_entry.state == ConfigEntryState.LOADED
+    assert_nvr_camera_registry(hass, mock_config_entry, selected)
+
+
+async def test_nvr_camera_registry_after_reconfigure(hass, mock_isapi, mock_config_entry, nvr_channels):
+    """Adding D1 and reconfiguring preserves D3 identifiers and device assignments."""
+    selected, driveway, garden = nvr_channels
+    mock_device_endpoints("DS-7608NXI-I2")
+    mock_config_entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(mock_config_entry.entry_id)
+    await hass.async_block_till_done()
+    before = assert_nvr_camera_registry(hass, mock_config_entry, selected)
+    hass.config_entries.async_update_entry(mock_config_entry, unique_id=mock_config_entry.runtime_data.device_info.serial_no)
+
+    selected.insert(0, driveway)
+    result = await mock_config_entry.start_reconfigure_flow(hass)
+    assert result["type"] is FlowResultType.FORM
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], user_input=TEST_CONFIG)
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "reconfigure_successful"
+    await hass.async_block_till_done()
+    assert mock_config_entry.state == ConfigEntryState.LOADED
+    after = assert_nvr_camera_registry(hass, mock_config_entry, selected)
+    assert {stream: after[stream] for stream in before} == before
